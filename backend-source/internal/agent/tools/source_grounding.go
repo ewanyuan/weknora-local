@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/Tencent/WeKnora/internal/types"
@@ -16,10 +17,14 @@ const AssociationExcerptMarker = "[association-excerpt] 摘自关联记录，未
 
 const sourceDocHistoryBodyRunes = 4000
 
-// SourceCard is a wiki page (or preserved history line) that names its source
-// document. Direct evidence for the card has to come from that document.
+// SourceCard is one cited card (or a preserved history line) that names its
+// source document. Direct evidence for the card has to come from that document.
+// PageTitle is the wiki page the card was read from. A shared page title, such
+// as an association record prefixed with 「机制关联记录：」, is not itself proof
+// that every card on the page was used.
 type SourceCard struct {
 	Title              string
+	PageTitle          string
 	SourceKnowledgeIDs []string
 }
 
@@ -41,9 +46,12 @@ var (
 	chunkOpenRE       = regexp.MustCompile(`(?is)<chunk\b[^>]*>`)
 	chunkBlockRE      = regexp.MustCompile(`(?is)<chunk\b([^>]*)>(.*?)</chunk>`)
 	wikiPageBlockRE   = regexp.MustCompile(`(?is)<wiki_page\b[^>]*>.*?</wiki_page>`)
+	searchPageBlockRE = regexp.MustCompile(`(?is)<page>\s*<knowledge_base_id>.*?</page>`)
 	linkTitleRE       = regexp.MustCompile(`\[\[([^\]|]+)\|([^\]]+)\]\]`)
-	sourceTagRE       = regexp.MustCompile(`(?i)<source\b[^>]*\bknowledge_id\s*=\s*"([^"]+)"`)
-	cardLineRE        = regexp.MustCompile(`card "([^"]+)" source_knowledge_id=([^\s]+)`)
+	sourceElementRE   = regexp.MustCompile(`(?is)<source\b([^>]*?)>(.*?)</source>|<source\b([^>]*?)\s*/>`)
+	cardLineRE        = regexp.MustCompile(`card "([^"]+)"(?: page_title="([^"]*)")? source_knowledge_id=([^\s]+)`)
+	cardCodeRE        = regexp.MustCompile(`\b[A-Za-z]{1,6}[0-9]{1,4}\b`)
+	cardCodeOnlyRE    = regexp.MustCompile(`^[A-Za-z]{1,6}[0-9]{1,4}$`)
 	kbCitationRE      = regexp.MustCompile(`(?is)<kb\b[^>]*>`)
 )
 
@@ -116,8 +124,11 @@ func KnowledgeIDsFromToolResult(result *types.ToolResult) []string {
 	return dedupeStrings(ids)
 }
 
-// SourceCardsFromText finds wiki pages that name a source document, plus the
-// compact card lines history keeps after redaction.
+// SourceCardsFromText finds cited cards inside wiki pages and wiki search hits,
+// plus the compact card lines history keeps after redaction. Each
+// <source knowledge_id> is its own card. A generic source label such as
+// "原文" keeps the wiki page title; an evidence label that names the card
+// (book title, quotation, or card code) is kept as the card title.
 func SourceCardsFromText(text string) []SourceCard {
 	if strings.TrimSpace(text) == "" {
 		return nil
@@ -126,37 +137,170 @@ func SourceCardsFromText(text string) []SourceCard {
 	seen := map[string]struct{}{}
 	add := func(card SourceCard) {
 		card.Title = strings.TrimSpace(card.Title)
+		card.PageTitle = strings.TrimSpace(card.PageTitle)
 		card.SourceKnowledgeIDs = dedupeStrings(card.SourceKnowledgeIDs)
 		if utf8.RuneCountInString(card.Title) < 2 || len(card.SourceKnowledgeIDs) == 0 {
 			return
 		}
-		key := card.Title + "\x00" + strings.Join(card.SourceKnowledgeIDs, ",")
+		key := card.Title + "\x00" + card.PageTitle + "\x00" + strings.Join(card.SourceKnowledgeIDs, ",")
 		if _, ok := seen[key]; ok {
 			return
 		}
 		seen[key] = struct{}{}
 		cards = append(cards, card)
 	}
-	for _, block := range wikiPageBlockRE.FindAllString(text, -1) {
-		title := ""
+	addBlock := func(block string) {
+		pageTitle := ""
 		if match := linkTitleRE.FindStringSubmatch(block); len(match) == 3 {
-			title = match[2]
+			pageTitle = strings.TrimSpace(match[2])
 		}
-		var sources []string
-		for _, match := range sourceTagRE.FindAllStringSubmatch(block, -1) {
-			if len(match) == 2 {
-				sources = append(sources, match[1])
+		for _, match := range sourceElementRE.FindAllStringSubmatch(block, -1) {
+			attrs, inner := sourceElementParts(match)
+			id := firstLabeledID(attrs, attrKnowledgeIDRE, bareKnowledgeIDRE)
+			if id == "" {
+				continue
 			}
+			add(SourceCard{
+				Title:              sourceCardTitle(inner, pageTitle),
+				PageTitle:          pageTitle,
+				SourceKnowledgeIDs: []string{id},
+			})
 		}
-		add(SourceCard{Title: title, SourceKnowledgeIDs: sources})
+	}
+	for _, block := range wikiPageBlockRE.FindAllString(text, -1) {
+		addBlock(block)
+	}
+	// Search hits use <page>, not <wiki_page>. Drop wiki pages first so a
+	// page body cannot be parsed a second time.
+	remaining := wikiPageBlockRE.ReplaceAllString(text, "")
+	for _, block := range searchPageBlockRE.FindAllString(remaining, -1) {
+		addBlock(block)
 	}
 	for _, match := range cardLineRE.FindAllStringSubmatch(text, -1) {
-		if len(match) != 3 {
+		if len(match) != 4 {
 			continue
 		}
-		add(SourceCard{Title: match[1], SourceKnowledgeIDs: strings.Split(match[2], ",")})
+		add(SourceCard{
+			Title:              match[1],
+			PageTitle:          match[2],
+			SourceKnowledgeIDs: strings.Split(match[3], ","),
+		})
 	}
 	return cards
+}
+
+// SelectUsedSourceCards returns the cards an answer is actually using.
+// A shared association-page title does not mark every card on that page.
+// Naming the card (its evidence title, or its own card code such as T10)
+// does.
+func SelectUsedSourceCards(cards []SourceCard, answer string) []SourceCard {
+	if strings.TrimSpace(answer) == "" {
+		return nil
+	}
+	foldedAnswer := foldCardMatchText(answer)
+	pageCount := map[string]int{}
+	for _, card := range cards {
+		if key := foldCardMatchText(card.PageTitle); key != "" {
+			pageCount[key]++
+		}
+	}
+	var used []SourceCard
+	for _, card := range cards {
+		key := foldCardMatchText(card.PageTitle)
+		sharedPage := key != "" && pageCount[key] > 1
+		if card.usedInAnswer(answer, foldedAnswer, sharedPage) {
+			used = append(used, card)
+		}
+	}
+	return used
+}
+
+func (c SourceCard) usedInAnswer(answer, foldedAnswer string, sharedPage bool) bool {
+	if cardTitleUsed(answer, foldedAnswer, c.Title) {
+		return true
+	}
+	// Card codes are taken from this card's own title. A mechanism name on
+	// the shared page title (S-04) is not a card code.
+	if !cardCodeOnlyRE.MatchString(strings.TrimSpace(c.Title)) {
+		for _, code := range cardCodeRE.FindAllString(c.Title, -1) {
+			if boundedCardCode(answer, code) {
+				return true
+			}
+		}
+	}
+	pageKey := foldCardMatchText(c.PageTitle)
+	titleKey := foldCardMatchText(c.Title)
+	if sharedPage || pageKey == "" || pageKey == titleKey || utf8.RuneCountInString(pageKey) < 2 {
+		return false
+	}
+	return strings.Contains(foldedAnswer, pageKey)
+}
+
+func sourceElementParts(match []string) (attrs, inner string) {
+	if len(match) < 4 {
+		return "", ""
+	}
+	if strings.Contains(strings.ToLower(match[0]), "</source>") {
+		return match[1], strings.TrimSpace(match[2])
+	}
+	return match[3], ""
+}
+
+func sourceCardTitle(inner, pageTitle string) string {
+	inner = strings.TrimSpace(inner)
+	pageTitle = strings.TrimSpace(pageTitle)
+	if distinctiveSourceTitle(inner) {
+		return inner
+	}
+	if pageTitle != "" {
+		return pageTitle
+	}
+	return inner
+}
+
+func distinctiveSourceTitle(title string) bool {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return false
+	}
+	if hasBookMark(title) {
+		return true
+	}
+	return cardCodeRE.MatchString(title)
+}
+
+func cardTitleUsed(answer, foldedAnswer, title string) bool {
+	title = strings.TrimSpace(title)
+	if utf8.RuneCountInString(title) < 2 {
+		return false
+	}
+	if cardCodeOnlyRE.MatchString(title) {
+		return boundedCardCode(answer, title)
+	}
+	folded := foldCardMatchText(title)
+	if utf8.RuneCountInString(folded) < 2 {
+		return false
+	}
+	return strings.Contains(foldedAnswer, folded)
+}
+
+// foldCardMatchText drops whitespace and book/quote marks so an answer that
+// writes 「KPI 的合成谬误」 still matches a card titled 「KPI的合成谬误」.
+func foldCardMatchText(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	for _, r := range s {
+		switch r {
+		case '《', '》', '「', '」', '『', '』', '"', '\'', '“', '”', '‘', '’':
+			continue
+		default:
+			if unicode.IsSpace(r) {
+				continue
+			}
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }
 
 // PreservedRetrievalIdentifiers is the compact id list kept when a knowledge
@@ -180,6 +324,11 @@ func PreservedRetrievalIdentifiers(content string) string {
 		fmt.Fprintf(&b, "chunk_ids: %s\n", strings.Join(cids, ", "))
 	}
 	for _, card := range cards {
+		if card.PageTitle != "" && card.PageTitle != card.Title {
+			fmt.Fprintf(&b, "card %q page_title=%q source_knowledge_id=%s\n",
+				card.Title, card.PageTitle, strings.Join(card.SourceKnowledgeIDs, ","))
+			continue
+		}
 		fmt.Fprintf(&b, "card %q source_knowledge_id=%s\n", card.Title, strings.Join(card.SourceKnowledgeIDs, ","))
 	}
 	return strings.TrimSpace(b.String())

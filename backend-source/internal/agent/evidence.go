@@ -245,13 +245,7 @@ func (s *sessionEvidence) addCardUnlocked(card agenttools.SourceCard) {
 }
 
 func (s *sessionEvidence) cardsUsedUnlocked(answer string) []agenttools.SourceCard {
-	var used []agenttools.SourceCard
-	for _, card := range s.cards {
-		if strings.Contains(answer, card.Title) {
-			used = append(used, card)
-		}
-	}
-	return used
+	return agenttools.SelectUsedSourceCards(s.cards, answer)
 }
 
 func (s *sessionEvidence) cardSourceReadUnlocked(card agenttools.SourceCard) bool {
