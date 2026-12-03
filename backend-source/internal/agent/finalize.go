@@ -3,6 +3,7 @@ package agent
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	agenttools "github.com/Tencent/WeKnora/internal/agent/tools"
@@ -138,7 +139,35 @@ Now generate the final answer:`, query, imageRequirement)
 		return err
 	}
 
-	if !answerDoneEmitted {
+	// The synthesis call is often the largest of the turn — fold its usage
+	// into the turn aggregate like every ReAct round.
+	if llmResult.Usage != nil {
+		state.TurnUsage.Accumulate(*llmResult.Usage)
+	}
+
+	// Safety net: strip any residual <think> blocks that may have leaked through.
+	// When FinalizeAnswer appends the association-excerpt marker, the tokens
+	// already streamed did not include it. Emit the same suffix the natural
+	// stop path emits, before the terminal done event when we still own it.
+	rawAnswer := agenttools.StripThinkBlocks(llmResult.Content)
+	fullAnswer := rawAnswer
+	if e.evidence != nil {
+		fullAnswer = e.evidence.FinalizeAnswer(rawAnswer)
+	}
+	if e.eventBus != nil &&
+		strings.Contains(fullAnswer, agenttools.AssociationExcerptMarker) &&
+		!strings.Contains(rawAnswer, agenttools.AssociationExcerptMarker) {
+		e.eventBus.Emit(ctx, event.Event{
+			ID:        answerID,
+			Type:      event.EventAgentFinalAnswer,
+			SessionID: sessionID,
+			Data: event.AgentFinalAnswerData{
+				Content: "\n\n" + agenttools.AssociationExcerptMarker,
+				Done:    false,
+			},
+		})
+	}
+	if !answerDoneEmitted && e.eventBus != nil {
 		e.eventBus.Emit(ctx, event.Event{
 			ID:        answerID,
 			Type:      event.EventAgentFinalAnswer,
@@ -148,18 +177,6 @@ Now generate the final answer:`, query, imageRequirement)
 				Done:    true,
 			},
 		})
-	}
-
-	// The synthesis call is often the largest of the turn — fold its usage
-	// into the turn aggregate like every ReAct round.
-	if llmResult.Usage != nil {
-		state.TurnUsage.Accumulate(*llmResult.Usage)
-	}
-
-	// Safety net: strip any residual <think> blocks that may have leaked through
-	fullAnswer := agenttools.StripThinkBlocks(llmResult.Content)
-	if e.evidence != nil {
-		fullAnswer = e.evidence.FinalizeAnswer(fullAnswer)
 	}
 	logger.Infof(ctx, "[Agent][FinalAnswer] Final answer generated: %d characters", len(fullAnswer))
 	common.PipelineInfo(ctx, "Agent", "final_answer_done", map[string]interface{}{

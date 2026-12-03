@@ -574,21 +574,6 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 			body:     page.Content,
 		}
 
-		for _, ref := range page.SourceRefs {
-			// SourceRefs might be "knowledgeID" or "knowledgeID|Title"
-			kid := ref
-			title := ""
-			if pipeIdx := strings.Index(ref, "|"); pipeIdx > 0 {
-				kid = ref[:pipeIdx]
-				title = ref[pipeIdx+1:]
-			}
-			if title != "" {
-				resolved.sources = append(resolved.sources, fmt.Sprintf(`<source knowledge_id="%s">%s</source>`, kid, title))
-			} else {
-				resolved.sources = append(resolved.sources, fmt.Sprintf(`<source knowledge_id="%s"/>`, kid))
-			}
-		}
-
 		// Index page special-case. wiki_pages.content used to hold
 		// "intro + full directory" markdown; on big KBs that was a
 		// multi-MB blob the LLM had no hope of reading end-to-end.
@@ -608,6 +593,10 @@ func (t *wikiReadPageTool) Execute(ctx context.Context, args json.RawMessage) (*
 			}
 		}
 
+		// Source tags are taken from the text the model actually sees, plus any
+		// SourceRefs already stored on the page. Association tables keep the
+		// card document id in the object-id column rather than in SourceRefs.
+		resolved.sources = wikiSourceTags(page.SourceRefs, page.Summary+"\n"+resolved.body)
 		return resolved
 	}
 
@@ -944,9 +933,16 @@ func (t *wikiSearchTool) Execute(ctx context.Context, args json.RawMessage) (*ty
 			if seen {
 				summary = "(summary omitted, already seen in previous search)"
 			}
+			// Search hits do not include the page body. Source tags still have
+			// to be present so a card document id that appears in that body
+			// (or in SourceRefs) can be read with wiki_read_source_doc.
+			sourcesTag := ""
+			if sources := wikiSourceTags(p.SourceRefs, p.Content+"\n"+p.Summary); len(sources) > 0 {
+				sourcesTag = "\n<sources>\n" + strings.Join(sources, "\n") + "\n</sources>"
+			}
 			fmt.Fprintf(&sb,
-				"<page>\n<knowledge_base_id>%s</knowledge_base_id>\n<link>[[%s|%s]]</link>\n<type>%s</type>%s\n<summary>%s</summary>%s\n</page>\n",
-				h.kbID, p.Slug, p.Title, p.PageType, aliasesTag, summary, snippetTag,
+				"<page>\n<knowledge_base_id>%s</knowledge_base_id>\n<link>[[%s|%s]]</link>\n<type>%s</type>%s\n<summary>%s</summary>%s%s\n</page>\n",
+				h.kbID, p.Slug, p.Title, p.PageType, aliasesTag, summary, snippetTag, sourcesTag,
 			)
 		}
 		sb.WriteString("</search_results>")
