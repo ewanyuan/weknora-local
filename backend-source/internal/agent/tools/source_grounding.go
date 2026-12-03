@@ -52,6 +52,8 @@ var (
 	cardLineRE        = regexp.MustCompile(`card "([^"]+)"(?: page_title="([^"]*)")? source_knowledge_id=([^\s]+)`)
 	cardCodeRE        = regexp.MustCompile(`\b[A-Za-z]{1,6}[0-9]{1,4}\b`)
 	cardCodeOnlyRE    = regexp.MustCompile(`^[A-Za-z]{1,6}[0-9]{1,4}$`)
+	bookNameRE        = regexp.MustCompile(`《([^》]*)》`)
+	cardNameRE        = regexp.MustCompile(`[「『]([^」』]*)[」』]`)
 	kbCitationRE      = regexp.MustCompile(`(?is)<kb\b[^>]*>`)
 )
 
@@ -191,8 +193,11 @@ func SourceCardsFromText(text string) []SourceCard {
 
 // SelectUsedSourceCards returns the cards an answer is actually using.
 // A shared association-page title does not mark every card on that page.
-// Naming the card (its evidence title, or its own card code such as T10)
-// does.
+// A card is used when the answer names its evidence title — the book name
+// and/or the 「卡名」, with spaces and book marks folded — or names its card
+// code. A code that only one evidence card uses may stand alone. A reused
+// code counts only together with part of that card's own title that the
+// other cards sharing the code do not have.
 func SelectUsedSourceCards(cards []SourceCard, answer string) []SourceCard {
 	if strings.TrimSpace(answer) == "" {
 		return nil
@@ -204,29 +209,26 @@ func SelectUsedSourceCards(cards []SourceCard, answer string) []SourceCard {
 			pageCount[key]++
 		}
 	}
+	codeCount := cardCodeCounts(cards)
 	var used []SourceCard
-	for _, card := range cards {
+	for i, card := range cards {
 		key := foldCardMatchText(card.PageTitle)
 		sharedPage := key != "" && pageCount[key] > 1
-		if card.usedInAnswer(answer, foldedAnswer, sharedPage) {
+		if card.usedInAnswer(answer, foldedAnswer, sharedPage, cards, i, codeCount) {
 			used = append(used, card)
 		}
 	}
 	return used
 }
 
-func (c SourceCard) usedInAnswer(answer, foldedAnswer string, sharedPage bool) bool {
-	if cardTitleUsed(answer, foldedAnswer, c.Title) {
+func (c SourceCard) usedInAnswer(answer, foldedAnswer string, sharedPage bool, cards []SourceCard, index int, codeCount map[string]int) bool {
+	if evidenceTitleNamesCard(foldedAnswer, c, cards) {
 		return true
 	}
 	// Card codes are taken from this card's own title. A mechanism name on
 	// the shared page title (S-04) is not a card code.
-	if !cardCodeOnlyRE.MatchString(strings.TrimSpace(c.Title)) {
-		for _, code := range cardCodeRE.FindAllString(c.Title, -1) {
-			if boundedCardCode(answer, code) {
-				return true
-			}
-		}
+	if cardCodeNamesCard(answer, foldedAnswer, c, cards, index, codeCount) {
+		return true
 	}
 	pageKey := foldCardMatchText(c.PageTitle)
 	titleKey := foldCardMatchText(c.Title)
@@ -234,6 +236,184 @@ func (c SourceCard) usedInAnswer(answer, foldedAnswer string, sharedPage bool) b
 		return false
 	}
 	return strings.Contains(foldedAnswer, pageKey)
+}
+
+// evidenceTitleNamesCard reports whether the answer contains this card's
+// evidence title, or a book name or 「卡名」 that no other evidence card uses.
+func evidenceTitleNamesCard(foldedAnswer string, card SourceCard, cards []SourceCard) bool {
+	title := strings.TrimSpace(card.Title)
+	if utf8.RuneCountInString(title) < 2 {
+		return false
+	}
+	if cardTitleUsed(foldedAnswer, title) {
+		return true
+	}
+	for _, name := range bracketedNames(title, cardNameRE) {
+		if phraseNamesOneCard(foldedAnswer, name, cards) {
+			return true
+		}
+	}
+	for _, name := range bracketedNames(title, bookNameRE) {
+		if phraseNamesOneCard(foldedAnswer, name, cards) {
+			return true
+		}
+	}
+	return false
+}
+
+// cardCodeNamesCard reports whether the answer cites one of this card's codes.
+// A code that no other evidence card uses can stand alone. A reused code
+// counts only when the answer also contains part of this card's own title
+// that the other cards with that code do not share.
+func cardCodeNamesCard(answer, foldedAnswer string, card SourceCard, cards []SourceCard, index int, codeCount map[string]int) bool {
+	self := cardIdentity(card)
+	for _, code := range codesInTitle(card.Title) {
+		if !boundedCardCode(answer, code) {
+			continue
+		}
+		if codeCount[code] <= 1 {
+			return true
+		}
+		for _, fragment := range titleFragments(card.Title) {
+			if !strings.Contains(foldedAnswer, fragment) {
+				continue
+			}
+			if fragmentSharedWithSameCode(fragment, code, self, cards, index) {
+				continue
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func phraseNamesOneCard(foldedAnswer, phrase string, cards []SourceCard) bool {
+	folded := foldCardMatchText(phrase)
+	if utf8.RuneCountInString(folded) < 2 || !strings.Contains(foldedAnswer, folded) {
+		return false
+	}
+	return distinctCardsContaining(cards, folded) == 1
+}
+
+func cardCodeCounts(cards []SourceCard) map[string]int {
+	counts := map[string]int{}
+	seen := map[string]struct{}{}
+	for _, card := range cards {
+		id := cardIdentity(card)
+		for _, code := range codesInTitle(card.Title) {
+			key := code + "\x00" + id
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			counts[code]++
+		}
+	}
+	return counts
+}
+
+func codesInTitle(title string) []string {
+	var codes []string
+	seen := map[string]struct{}{}
+	for _, code := range cardCodeRE.FindAllString(title, -1) {
+		if _, ok := seen[code]; ok {
+			continue
+		}
+		seen[code] = struct{}{}
+		codes = append(codes, code)
+	}
+	return codes
+}
+
+func cardIdentity(card SourceCard) string {
+	return foldCardMatchText(card.Title) + "\x00" + strings.Join(card.SourceKnowledgeIDs, ",")
+}
+
+func distinctCardsContaining(cards []SourceCard, folded string) int {
+	if folded == "" {
+		return 0
+	}
+	seen := map[string]struct{}{}
+	for _, card := range cards {
+		if strings.Contains(foldCardMatchText(card.Title), folded) {
+			seen[cardIdentity(card)] = struct{}{}
+		}
+	}
+	return len(seen)
+}
+
+func fragmentSharedWithSameCode(fragment, code, self string, cards []SourceCard, index int) bool {
+	for i, other := range cards {
+		if i == index || cardIdentity(other) == self {
+			continue
+		}
+		if !boundedCardCode(other.Title, code) {
+			continue
+		}
+		if strings.Contains(foldCardMatchText(other.Title), fragment) {
+			return true
+		}
+	}
+	return false
+}
+
+// titleFragments returns folded pieces of a card title that can tell it apart
+// from another card: the book name, the 「卡名」, the title text that is left
+// after those and the card code are removed, and book-name segments split on
+// middle dots.
+func titleFragments(title string) []string {
+	var parts []string
+	seen := map[string]struct{}{}
+	add := func(value string) {
+		folded := foldCardMatchText(value)
+		if utf8.RuneCountInString(folded) < 2 || cardCodeOnlyRE.MatchString(folded) {
+			return
+		}
+		if _, ok := seen[folded]; ok {
+			return
+		}
+		seen[folded] = struct{}{}
+		parts = append(parts, folded)
+	}
+	for _, name := range bracketedNames(title, bookNameRE) {
+		add(name)
+		for _, segment := range splitCardTitleSegments(name) {
+			add(segment)
+		}
+	}
+	for _, name := range bracketedNames(title, cardNameRE) {
+		add(name)
+	}
+	residue := bookNameRE.ReplaceAllString(title, " ")
+	residue = cardNameRE.ReplaceAllString(residue, " ")
+	residue = cardCodeRE.ReplaceAllString(residue, " ")
+	add(residue)
+	for _, segment := range splitCardTitleSegments(residue) {
+		add(segment)
+	}
+	return parts
+}
+
+func bracketedNames(title string, expression *regexp.Regexp) []string {
+	matches := expression.FindAllStringSubmatch(title, -1)
+	names := make([]string, 0, len(matches))
+	for _, match := range matches {
+		if len(match) >= 2 {
+			names = append(names, match[1])
+		}
+	}
+	return names
+}
+
+func splitCardTitleSegments(value string) []string {
+	return strings.FieldsFunc(value, func(r rune) bool {
+		switch r {
+		case '·', '・', '•', '‧', '･', '．', '、', '，', ',', ':', '：':
+			return true
+		default:
+			return unicode.IsSpace(r)
+		}
+	})
 }
 
 func sourceElementParts(match []string) (attrs, inner string) {
@@ -269,13 +449,12 @@ func distinctiveSourceTitle(title string) bool {
 	return cardCodeRE.MatchString(title)
 }
 
-func cardTitleUsed(answer, foldedAnswer, title string) bool {
+func cardTitleUsed(foldedAnswer, title string) bool {
 	title = strings.TrimSpace(title)
-	if utf8.RuneCountInString(title) < 2 {
+	// A title that is only a card code is handled with the other codes, so a
+	// shared code cannot match on the title string alone.
+	if cardCodeOnlyRE.MatchString(title) || utf8.RuneCountInString(title) < 2 {
 		return false
-	}
-	if cardCodeOnlyRE.MatchString(title) {
-		return boundedCardCode(answer, title)
 	}
 	folded := foldCardMatchText(title)
 	if utf8.RuneCountInString(folded) < 2 {

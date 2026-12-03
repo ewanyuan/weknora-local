@@ -102,6 +102,104 @@ func TestStripKBCitationsDropsUnknownChunkIDs(t *testing.T) {
 	}
 }
 
+func TestSelectUsedSourceCardsDoesNotFanOutSharedCodes(t *testing.T) {
+	const page = "世界知识机制关联表"
+	cards := []SourceCard{
+		{Title: assocWuTitle, PageTitle: page, SourceKnowledgeIDs: []string{"wu"}},
+		{Title: "《吴伯凡·伯凡·日知录》S3「交付节奏」", PageTitle: page, SourceKnowledgeIDs: []string{"wu-s3"}},
+		{Title: "《刘嘉·统计学20讲》T10", PageTitle: page, SourceKnowledgeIDs: []string{"liu"}},
+		{Title: assocTaoTitle, PageTitle: page, SourceKnowledgeIDs: []string{"tao"}},
+		{Title: "《失控》T1", PageTitle: page, SourceKnowledgeIDs: []string{"chaos"}},
+	}
+	cases := []struct {
+		name   string
+		answer string
+		want   []string
+	}{
+		{
+			name:   "partial book and code",
+			answer: "吴伯凡 T10 把部门指标当成了整体。",
+			want:   []string{"wu"},
+		},
+		{
+			name:   "card name",
+			answer: "问题在于「KPI的合成谬误」。",
+			want:   []string{"wu"},
+		},
+		{
+			name:   "card name with folded spaces",
+			answer: "问题在于「KPI 的合成谬误」。",
+			want:   []string{"wu"},
+		},
+		{
+			name:   "full title with folded spaces",
+			answer: "依据《吴伯凡·伯凡·日知录》T10「KPI 的合成谬误」，没有提到另一张卡。",
+			want:   []string{"wu"},
+		},
+		{
+			name:   "book code and a unique second code",
+			answer: "《吴伯凡·伯凡·日知录》T10 与 S16 对照了原文。",
+			want:   []string{"wu", "tao"},
+		},
+		{
+			name:   "other book owns the shared code",
+			answer: "《刘嘉·统计学20讲》T10 讲的是抽样。",
+			want:   []string{"liu"},
+		},
+		{
+			name:   "bare shared code",
+			answer: "卡片 T10 出现了很多次。",
+			want:   nil,
+		},
+		{
+			name:   "bare unique code",
+			answer: "卡片 S16 来自数字化转型。",
+			want:   []string{"tao"},
+		},
+		{
+			name:   "shared page title",
+			answer: "世界知识机制关联表汇总了这些机制，不点名具体卡片。",
+			want:   nil,
+		},
+		{
+			name:   "shared page title plus a unique code",
+			answer: "世界知识机制关联表中的 S16。",
+			want:   []string{"tao"},
+		},
+		{
+			name:   "same book without a code",
+			answer: "《吴伯凡·伯凡·日知录》讨论了局部与整体。",
+			want:   nil,
+		},
+		{
+			name:   "same book with its own code",
+			answer: "《吴伯凡·伯凡·日知录》S3。",
+			want:   []string{"wu-s3"},
+		},
+		{
+			name:   "distinct other card",
+			answer: "《失控》T1 不是这道题的材料。",
+			want:   []string{"chaos"},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := usedSourceIDs(SelectUsedSourceCards(cards, tc.answer))
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func usedSourceIDs(cards []SourceCard) []string {
+	ids := make([]string, 0, len(cards))
+	for _, card := range cards {
+		ids = append(ids, strings.Join(card.SourceKnowledgeIDs, ","))
+	}
+	return ids
+}
+
 func TestSourceCardsFromWikiPage(t *testing.T) {
 	text := `<wiki_page><metadata><link>[[entity/wu|吴伯凡 T10]]</link></metadata><sources><source knowledge_id="card-src">原文</source></sources></wiki_page>`
 	cards := SourceCardsFromText(text)
