@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -34,6 +35,14 @@ type webMeta struct {
 // round). Handles are never persisted or accepted across requests.
 type sourceRegistry struct {
 	citationsEnabled bool
+	// citationGrounding limits <kb> expansion to chunks that a tool result
+	// actually returned. Recent documents and prior-answer citations stay
+	// addressable as handles but cannot be cited.
+	citationGrounding bool
+	allowChunk        func(chunkID string) bool
+
+	mu             sync.RWMutex
+	groundedChunks map[string]struct{}
 
 	chunks *handleTable[ChunkReference]
 	docs   *handleTable[struct{}]
@@ -168,7 +177,77 @@ func (r *sourceRegistry) RegisterSearchResults(results []*types.SearchResult) {
 			ChunkIndex:      result.ChunkIndex,
 			ChunkType:       result.ChunkType,
 		})
+		r.noteGroundedChunk(result.ID)
 	}
+}
+
+func (r *sourceRegistry) enableCitationGrounding() {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.citationGrounding = true
+	if r.groundedChunks == nil {
+		r.groundedChunks = map[string]struct{}{}
+	}
+}
+
+func (r *sourceRegistry) noteGroundedChunk(id string) {
+	if r == nil {
+		return
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.citationGrounding {
+		return
+	}
+	if r.groundedChunks == nil {
+		r.groundedChunks = map[string]struct{}{}
+	}
+	r.groundedChunks[id] = struct{}{}
+}
+
+func (r *sourceRegistry) groundingEnabled() bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.citationGrounding
+}
+
+func (r *sourceRegistry) chunkGrounded(id string) bool {
+	if r == nil {
+		return false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if !r.citationGrounding {
+		return true
+	}
+	_, ok := r.groundedChunks[strings.TrimSpace(id)]
+	return ok
+}
+
+// chunkCitationAllowed reports whether a chunk may become a public <kb> tag.
+// Grounding is opt-in. When it is on, the chunk must have been returned by a
+// tool and must pass the optional session guard.
+func (r *sourceRegistry) chunkCitationAllowed(chunkID string) bool {
+	if r == nil {
+		return false
+	}
+	if r.groundingEnabled() && !r.chunkGrounded(chunkID) {
+		return false
+	}
+	if r.allowChunk != nil && !r.allowChunk(chunkID) {
+		return false
+	}
+	return true
 }
 
 func firstNonEmpty(values ...string) string {

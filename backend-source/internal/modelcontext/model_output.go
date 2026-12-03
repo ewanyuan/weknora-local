@@ -110,6 +110,7 @@ func (r *sourceRegistry) modelDocumentInfoOutput(rows []map[string]interface{}, 
 				DocumentTitle: title,
 				ChunkType:     "faq",
 			})
+			r.noteGroundedChunk(chunkID)
 			fmt.Fprintf(&b, "  <document id=\"%s\" type=\"faq\">\n", escapeAttr(docHandle))
 			fmt.Fprintf(&b, "    <chunk id=\"%s\" type=\"faq\">\n", escapeAttr(chunkHandle))
 			if title != "" {
@@ -196,6 +197,7 @@ func (r *sourceRegistry) modelKnowledgeOutput(mode string, rows []map[string]int
 			ChunkIndex:      chunkIndex,
 			ChunkType:       chunkType,
 		})
+		r.noteGroundedChunk(chunkID)
 		chunks = append(chunks, modelChunk{
 			handle:     chunkHandle,
 			docHandle:  r.RegisterDocument(knowledgeID),

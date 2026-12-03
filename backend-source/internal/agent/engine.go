@@ -61,6 +61,8 @@ type AgentEngine struct {
 	// changed, so there is no reason to spend another summarization call.
 	compactionExhaustedAt int
 	modelContext          *modelcontext.Registry // single request-local boundary for every model handle
+	evidence              *sessionEvidence       // ids actually returned by tool results this session
+	cardSourceNudges      int                    // one reminder to read a card's own source before answering
 }
 
 // ImageDescriberFunc generates a text description of an image.
@@ -105,6 +107,9 @@ func NewAgentEngine(
 		KeepRecentTokens: config.CompactionKeepRecentTokens,
 		MaxSummaryTokens: engine.getCompletionTokenBudget(),
 	})
+	engine.evidence = newSessionEvidence()
+	engine.modelContext.EnableCitationGrounding()
+	engine.modelContext.SetCitationAllow(engine.evidence.AllowChunk)
 
 	return engine
 }
@@ -311,7 +316,10 @@ func (e *AgentEngine) Execute(
 	systemPrompt := e.buildSystemPrompt(ctx)
 	logger.Debugf(ctx, "[Agent] SystemPrompt: %d chars", len(systemPrompt))
 
-	// Initialize messages with history
+	// Initialize messages with history. Seed the evidence ledger from the
+	// unredacted tool messages so a later turn can still see which documents
+	// and chunks were actually returned.
+	e.seedEvidence(llmContext)
 	var imgs []string
 	if len(imageURLs) > 0 {
 		imgs = imageURLs[0]
@@ -361,6 +369,63 @@ func (e *AgentEngine) Execute(
 // finishAgentSpan records the final outcome of an agent execution onto the
 // top-level Langfuse span. Extracted so the same payload is used for both
 // success and error return paths in Execute().
+func (e *AgentEngine) seedEvidence(messages []chat.Message) {
+	if e == nil || e.evidence == nil {
+		return
+	}
+	for _, msg := range messages {
+		if msg.Role != "tool" {
+			continue
+		}
+		e.evidence.IngestHistoryMessage(msg.Name, msg.Content)
+	}
+}
+
+func (e *AgentEngine) cardSourceNudge(knowledgeIDs []string) string {
+	handles := make([]string, 0, len(knowledgeIDs))
+	for _, id := range knowledgeIDs {
+		handle := ""
+		if e.modelContext != nil {
+			handle = e.modelContext.DocumentHandle(id)
+		}
+		if handle == "" {
+			handle = id
+		}
+		handles = append(handles, handle)
+	}
+	return "A selected card is being used as direct evidence, but its own source document has not been read. " +
+		"Call wiki_read_source_doc on that card's source document first (" + strings.Join(handles, ", ") + "). " +
+		"Do not read an unrelated recent document instead. If the source cannot be read, say the answer is excerpted from association records and do not attach a direct source citation."
+}
+
+// rewriteFinalAnswer applies the card-source policy to a terminal answer and,
+// when the text was already streamed, emits the suffix that streaming could
+// not know about (the association-excerpt marker).
+func (e *AgentEngine) rewriteFinalAnswer(ctx context.Context, sessionID string, response *types.ChatResponse) string {
+	if response == nil {
+		return ""
+	}
+	if e == nil || e.evidence == nil {
+		return response.Content
+	}
+	rewritten := e.evidence.FinalizeAnswer(response.Content)
+	if response.AnswerStreamed && response.AnswerEventID != "" && e.eventBus != nil &&
+		strings.Contains(rewritten, agenttools.AssociationExcerptMarker) &&
+		!strings.Contains(response.Content, agenttools.AssociationExcerptMarker) {
+		e.eventBus.Emit(ctx, event.Event{
+			ID:        response.AnswerEventID,
+			Type:      event.EventAgentFinalAnswer,
+			SessionID: sessionID,
+			Data: event.AgentFinalAnswerData{
+				Content: "\n\n" + agenttools.AssociationExcerptMarker,
+				Done:    false,
+			},
+		})
+	}
+	response.Content = rewritten
+	return rewritten
+}
+
 func finishAgentSpan(span *langfuse.Span, state *types.AgentState, err error) {
 	if span == nil {
 		return
@@ -659,6 +724,21 @@ func (e *AgentEngine) runReActIteration(
 			response.Usage.PromptCacheHitRate(), response.Usage.CacheStatus)
 	}
 
+	// A card used as direct evidence has to be read from its own source
+	// document before the turn ends. Remind the model once; if that source
+	// still cannot be read, the answer is marked as an association excerpt.
+	if isNaturalStopFinishReason(response.FinishReason) && len(response.ToolCalls) == 0 &&
+		strings.TrimSpace(response.Content) != "" && e.evidence != nil && e.cardSourceNudges < 1 {
+		if pending := e.evidence.PendingSourceReads(response.Content); len(pending) > 0 {
+			e.cardSourceNudges++
+			*messagesPtr = append(*messagesPtr, chat.Message{
+				Role:    "user",
+				Content: e.cardSourceNudge(pending),
+			})
+			return iterOutcomeContinue, nil
+		}
+	}
+
 	// Detect stuck loops: if the LLM keeps returning the same content
 	// without tool calls (e.g., an unhandled finish reason), break early.
 	if len(response.ToolCalls) == 0 && response.Content != "" {
@@ -671,7 +751,7 @@ func (e *AgentEngine) runReActIteration(
 		if *consecutiveSameContent >= maxRepeatedResponseRounds {
 			logger.Warnf(ctx, "[Agent][Round-%d] Detected stuck loop: same content repeated %d times (finish=%s), stopping",
 				round, *consecutiveSameContent+1, response.FinishReason)
-			state.FinalAnswer = response.Content
+			state.FinalAnswer = e.rewriteFinalAnswer(ctx, sessionID, response)
 			state.IsComplete = true
 			return iterOutcomeBreak, nil
 		}
@@ -709,6 +789,9 @@ func (e *AgentEngine) runReActIteration(
 	}
 
 	// 2. Analyze: Check for stop conditions (natural stop with no tool calls)
+	if isNaturalStopFinishReason(response.FinishReason) && len(response.ToolCalls) == 0 {
+		e.rewriteFinalAnswer(ctx, sessionID, response)
+	}
 	verdict := e.analyzeResponse(ctx, response, step, state.CurrentRound, sessionID, roundStart)
 	if verdict.isDone {
 		// Guard against empty content: when the LLM stops naturally with no

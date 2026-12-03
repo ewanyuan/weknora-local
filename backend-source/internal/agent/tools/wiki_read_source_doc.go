@@ -102,6 +102,14 @@ func enrichChunkImageInfo(
 	}
 }
 
+func writeSourceChunk(b *strings.Builder, index int, chunkID, extraAttr, content string) {
+	fmt.Fprintf(b, "<chunk index=\"%d\" chunk_id=\"%s\"%s>\n%s\n</chunk>\n", index, escapeChunkID(chunkID), extraAttr, content)
+}
+
+func escapeChunkID(id string) string {
+	return strings.NewReplacer("&", "&amp;", `"`, "&quot;", "<", "&lt;").Replace(id)
+}
+
 func enrichChunkContent(c *types.Chunk) string {
 	content := c.Content
 	if c.ImageInfo != "" {
@@ -250,7 +258,7 @@ func (t *wikiReadSourceDocTool) Execute(ctx context.Context, args json.RawMessag
 					reachedMax = true
 					break
 				}
-				fmt.Fprintf(&chunksOutput, "<chunk index=\"%d\" type=\"range\">\n%s\n</chunk>\n", chunkNum, chunkContent)
+				writeSourceChunk(&chunksOutput, chunkNum, c.ID, ` type="range"`, chunkContent)
 				appendFormattedChunk(c, chunkContent)
 				matchCount++
 				continue
@@ -270,7 +278,7 @@ func (t *wikiReadSourceDocTool) Execute(ctx context.Context, args json.RawMessag
 					// Output previous chunk for context
 					if prevChunk != nil && !outputtedIndices[prevChunk.ChunkIndex] {
 						prevContent := enrichChunkContent(prevChunk)
-						fmt.Fprintf(&chunksOutput, "<chunk index=\"%d\" type=\"context_before\">\n%s\n</chunk>\n", prevChunk.ChunkIndex+1, prevContent)
+						writeSourceChunk(&chunksOutput, prevChunk.ChunkIndex+1, prevChunk.ID, ` type="context_before"`, prevContent)
 						appendFormattedChunk(prevChunk, prevContent)
 						outputtedIndices[prevChunk.ChunkIndex] = true
 					}
@@ -281,7 +289,7 @@ func (t *wikiReadSourceDocTool) Execute(ctx context.Context, args json.RawMessag
 					if re != nil {
 						matchAttr = ` type="match"`
 					}
-					fmt.Fprintf(&chunksOutput, "<chunk index=\"%d\"%s>\n%s\n</chunk>\n", c.ChunkIndex+1, matchAttr, chunkContent)
+					writeSourceChunk(&chunksOutput, c.ChunkIndex+1, c.ID, matchAttr, chunkContent)
 					appendFormattedChunk(c, chunkContent)
 					outputtedIndices[c.ChunkIndex] = true
 				}
@@ -291,7 +299,7 @@ func (t *wikiReadSourceDocTool) Execute(ctx context.Context, args json.RawMessag
 				}
 			} else if forceOutputNext {
 				if !outputtedIndices[c.ChunkIndex] {
-					fmt.Fprintf(&chunksOutput, "<chunk index=\"%d\" type=\"context_after\">\n%s\n</chunk>\n", c.ChunkIndex+1, chunkContent)
+					writeSourceChunk(&chunksOutput, c.ChunkIndex+1, c.ID, ` type="context_after"`, chunkContent)
 					appendFormattedChunk(c, chunkContent)
 					outputtedIndices[c.ChunkIndex] = true
 				}

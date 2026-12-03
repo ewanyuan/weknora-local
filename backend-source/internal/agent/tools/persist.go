@@ -125,7 +125,14 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 				continue
 			}
 			result := *tc.Result
-			if isSandboxContentTool(tc.Name) {
+			originalData := result.Data
+			if tc.Name == ToolWikiReadSourceDoc {
+				// Keep the chunk ids and bodies that were actually returned.
+				// A one-line "content omitted" archive cannot be cited later.
+				if formatted := FormatWikiSourceDocHistory(&result); formatted != "" {
+					result.Output = formatted
+				}
+			} else if isSandboxContentTool(tc.Name) {
 				// display_type is for the live card; history still needs the
 				// command, exit, and a head+tail of the streams. Replacing
 				// that with a one-line "output omitted" leaves the next turn
@@ -135,6 +142,19 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 				result.Output = compactToolSummary(result.Success, result.Error, result.Data)
 			}
 			result.Data = SanitizeToolDataForPersist(tc.Name, result.Data)
+			if tc.Name == ToolWikiReadSourceDoc {
+				if result.Data == nil {
+					result.Data = map[string]interface{}{}
+				}
+				if originalData != nil {
+					if chunks, ok := originalData["chunks"]; ok {
+						result.Data["chunks"] = chunks
+					}
+				}
+				if ids := ChunkIDsFromToolResult(&types.ToolResult{Success: true, Output: result.Output, Data: originalData}); len(ids) > 0 {
+					result.Data["chunk_ids"] = ids
+				}
+			}
 			compactSandboxStreamFields(result.Data)
 			toolCalls[j].Result = &result
 		}
@@ -147,6 +167,14 @@ func SanitizeAgentStepsForStorage(steps []types.AgentStep) []types.AgentStep {
 func CompactToolOutputForHistory(toolName string, result *types.ToolResult) string {
 	if result == nil {
 		return ""
+	}
+	if toolName == ToolWikiReadSourceDoc {
+		if formatted := FormatWikiSourceDocHistory(result); formatted != "" {
+			if result.Success {
+				return formatted
+			}
+			return failedToolVisibleContent(formatted, result.Error)
+		}
 	}
 	if isSandboxContentTool(toolName) {
 		if rebuilt := compactSandboxHistory(result); rebuilt != "" {
@@ -301,10 +329,10 @@ func compactToolSummary(success bool, errMsg string, data map[string]interface{}
 			return fmt.Sprintf("Loaded FAQ entry: %s (content omitted from history)", q)
 		}
 		if title != "" && total > 0 {
-			return fmt.Sprintf("Listed %d/%d chunks from %s (content omitted from history)", fetched, total, title)
+			return appendChunkIDList(fmt.Sprintf("Listed %d/%d chunks from %s (content omitted from history)", fetched, total, title), data)
 		}
 		if title != "" {
-			return fmt.Sprintf("Listed chunks from %s (content omitted from history)", title)
+			return appendChunkIDList(fmt.Sprintf("Listed chunks from %s (content omitted from history)", title), data)
 		}
 	case "grep_results":
 		chunks := intField(data, "total_matches")
@@ -365,6 +393,14 @@ func compactToolSummary(success bool, errMsg string, data map[string]interface{}
 		return fmt.Sprintf("Tool completed (%s; payload omitted from history)", displayType)
 	}
 	return "Tool completed (payload omitted from history)"
+}
+
+func appendChunkIDList(summary string, data map[string]interface{}) string {
+	ids := ChunkIDsFromToolResult(&types.ToolResult{Success: true, Data: data})
+	if len(ids) == 0 {
+		return summary
+	}
+	return summary + "\nchunk_ids: " + strings.Join(ids, ", ")
 }
 
 func stringField(data map[string]interface{}, key string) string {
