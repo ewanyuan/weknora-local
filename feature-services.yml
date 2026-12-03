@@ -1,0 +1,141 @@
+services:
+  frontend:
+    volumes:
+    - E:/Interests/WeKnora-新版/frontend-dist:/usr/share/nginx/html:ro
+    - E:/Interests/WeKnora-新版/features/default.conf.template:/etc/nginx/templates/default.conf.template:ro
+    depends_on:
+      app:
+        condition: service_healthy
+      town-focus:
+        condition: service_healthy
+      group-plaza:
+        condition: service_healthy
+      semantic:
+        condition: service_healthy
+  town-focus:
+    image: sha256:c7c72473476981e224060e5468876475e1e296311508323b5e36c8a747a076f7
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      WEKNORA_APP: http://app:8080
+      WEKNORA_OWNER_ID: a0123673-c660-4dce-a3ba-b30baa6337da
+      WEKNORA_FOCUS_KB: ddeb2794-5fe1-449f-a765-d7a06f0cb855
+      FTD_PROXY: http://host.docker.internal:17891
+      HTTPS_PROXY: http://host.docker.internal:17891
+      HTTP_PROXY: http://host.docker.internal:17891
+      NO_PROXY: app,localhost,127.0.0.1,::1
+    volumes:
+    - C:/Users/yuan/AppData/Local/Packages/52299SuperElement.119436511DDC8_792yctbvabkar/LocalState/EBWebView/Default/Local
+      Storage:/appdata/Packages/52299SuperElement.119436511DDC8_792yctbvabkar/LocalState/EBWebView/Default/Local
+      Storage:ro
+    - E:/Interests/WeKnora-新版/town-state:/state
+    mem_limit: 256m
+    healthcheck:
+      test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:18083/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  group-plaza:
+    image: sha256:47dc02e1b2a0c598292f892f75a7ac860ed43457b0c5f74dd1c2eb0afe0c33f8
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      WEKNORA_APP: http://app:8080
+      WEKNORA_OWNER_ID: a0123673-c660-4dce-a3ba-b30baa6337da
+      WEKNORA_KB: 6c2b156d-8f02-49cc-9b7f-2df79d12dc21
+      WEKNORA_HOME_KB: ddeb2794-5fe1-449f-a765-d7a06f0cb855
+      DATA_DIR: /data
+      LEARNING_SYNC_ENABLED: "1"
+    volumes:
+    - E:/Interests/WeKnora-新版/plaza-data:/data
+    - E:/Interests/WeKnora-新版/features/plaza-server.mjs:/bridge/server.mjs:ro
+    - E:/Interests/WeKnora-新版/features/learning-api.mjs:/bridge/learning-api.mjs:ro
+    - E:/Interests/WeKnora-新版/features/reading-lottery.mjs:/bridge/reading-lottery.mjs:ro
+    - E:/Interests/WeKnora-新版/features/reading-notes.mjs:/bridge/reading-notes.mjs:ro
+    - E:/Interests/WeKnora-新版/features/daily-expectations.mjs:/bridge/daily-expectations.mjs:ro
+    - E:/Interests/WeKnora-新版/features/learning-sync.mjs:/bridge/learning-sync.mjs:ro
+    - E:/Interests/WeKnora-新版/features/sync-local.mjs:/bridge/sync-local.mjs:ro
+    - E:/Interests/WeKnora-新版/features/sync-core.mjs:/bridge/sync-core.mjs:ro
+    - E:/拓展学习/学习导航:/learning-catalog:ro
+    - E:/拓展学习/学习资料:/learning-materials:ro
+    - E:/Interests/叽叽喳喳广场_20261011/data/media:/data/media:ro
+    mem_limit: 256m
+    healthcheck:
+      test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:18085/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 20s
+      timeout: 5s
+      retries: 3
+  semantic:
+    image: sha256:47dc02e1b2a0c598292f892f75a7ac860ed43457b0c5f74dd1c2eb0afe0c33f8
+    pull_policy: never
+    restart: unless-stopped
+    command:
+    - node
+    - /service/server.mjs
+    environment:
+      WEKNORA_APP: http://app:8080
+      WEKNORA_OWNER_ID: a0123673-c660-4dce-a3ba-b30baa6337da
+      WEKNORA_TENANT: '10000'
+      PERSONAL_KB: ddeb2794-5fe1-449f-a765-d7a06f0cb855
+      REFERENCE_KB: 6c2b156d-8f02-49cc-9b7f-2df79d12dc21
+      SEMANTIC_NEO4J_URL: http://neo4j:7474
+      SEMANTIC_GRAPH_SCOPE: ewan-personal-v2
+    ports:
+    - 127.0.0.1:18186:18186
+    volumes:
+    - E:/Interests/WeKnora-新版/features/semantic:/service:ro
+    - E:/Interests/WeKnora-新版/semantic-seed:/seed:ro
+    - E:/Interests/WeKnora-新版/semantic-state:/data
+    - E:/Interests/WeKnora-新版/.private/semantic-native-key.txt:/run/secrets/semantic_native_key:ro
+    - E:/Interests/WeKnora-新版/.private/semantic-mcp-token.txt:/run/secrets/semantic_mcp_token:ro
+    - E:/Interests/WeKnora-新版/duty-state:/duties-data:ro
+    - E:/Interests/机会跟进:/opportunity-reports:ro
+    - E:/Interests/WeKnora-新版/.private/neo4j-password.txt:/run/secrets/semantic_neo4j_password:ro
+    mem_limit: 256m
+    healthcheck:
+      test:
+      - CMD
+      - node
+      - -e
+      - fetch('http://127.0.0.1:18186/health').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))
+      interval: 20s
+      timeout: 5s
+      retries: 3
+    depends_on:
+      neo4j:
+        condition: service_healthy
+  neo4j:
+    image: sha256:155c8aad10d5c838bc3bbc476c0418779086547822acb214ec5e3d49ba336907
+    pull_policy: never
+    restart: unless-stopped
+    ports:
+    - 127.0.0.1:18174:7474
+    - 127.0.0.1:18187:7687
+    volumes:
+    - neo4j-data:/data
+    environment:
+      NEO4J_AUTH: neo4j/${FRESH_NEO4J_PASSWORD}
+      NEO4J_server_memory_heap_initial__size: 256m
+      NEO4J_server_memory_heap_max__size: 384m
+      NEO4J_server_memory_pagecache_size: 128m
+      NEO4J_server_default__listen__address: 0.0.0.0
+    mem_limit: 1g
+    healthcheck:
+      test:
+      - CMD-SHELL
+      - /var/lib/neo4j/bin/cypher-shell -u neo4j -p "$${NEO4J_AUTH#neo4j/}" "RETURN
+        1" >/dev/null 2>&1
+      interval: 20s
+      timeout: 10s
+      retries: 6
+      start_period: 60s
+volumes:
+  neo4j-data: null

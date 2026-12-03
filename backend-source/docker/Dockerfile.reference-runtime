@@ -1,0 +1,6 @@
+# Match the rebuilt binary's Go module path to the installed, identical dictionaries.
+FROM weknora-installed-base:20261012 AS dictionaries
+FROM weknora-reference-wiki:20261012
+COPY --from=dictionaries /go/pkg/mod/github.com/yanyiwu/ /root/go/pkg/mod/github.com/yanyiwu/
+RUN chgrp appuser /root && chmod 710 /root && gosu appuser test -r /root/go/pkg/mod/github.com/yanyiwu/gojieba@v1.4.7/deps/cppjieba/dict/jieba.dict.utf8
+LABEL local.ewan.runtime="installed-jieba-1.4.7-at-build-path"

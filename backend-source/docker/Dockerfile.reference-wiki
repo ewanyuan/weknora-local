@@ -1,0 +1,28 @@
+# Retain the exact installed runtime and parser features; change only Wiki mode.
+FROM weknora-installed-base:20261012 AS dictionaries
+FROM golang:1.26-alpine AS go-toolchain
+FROM weknora-installed-base:20261012 AS builder
+USER root
+COPY --from=go-toolchain /usr/local/go /usr/local/go
+ENV PATH=/usr/local/go/bin:$PATH
+ENV GOPROXY=https://goproxy.cn|https://proxy.golang.org|direct
+ENV GOMAXPROCS=2
+ENV GOFLAGS=-p=2
+ENV CGO_CFLAGS=-Wno-deprecated-declarations
+WORKDIR /build
+COPY . .
+RUN --mount=type=cache,target=/root/go/pkg/mod go mod download
+RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+ENV PATH=/root/.cargo/bin:/usr/local/go/bin:$PATH
+RUN --mount=type=cache,target=/root/.cargo/registry --mount=type=cache,target=/root/.cargo/git ./scripts/build-anydoc-lib.sh
+RUN apt-get update && apt-get install -y --no-install-recommends libsqlite3-dev
+ENV GOMAXPROCS=2
+ENV GOFLAGS=-p=2
+RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build go test ./internal/types -run 'TestWikiManualOnlySeparatesReadingAndAutomaticIngestion|TestCuratedWikiUpdateRetainsOptionalBibliography' -count=1
+RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build go test ./internal/application/service -run 'TestCuratedWikiCASPreservesInterveningEditor|TestCuratedWikiBibliographyHasCASRevision' -count=1
+RUN --mount=type=cache,target=/root/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build CGO_ENABLED=1 go build -tags anydoc -ldflags="-w -s -X github.com/Tencent/WeKnora/internal/handler.Version=0.8.0 -X github.com/Tencent/WeKnora/internal/handler.Edition=standard -X github.com/Tencent/WeKnora/internal/handler.CommitID=1edcd54-manual-wiki -X google.golang.org/protobuf/reflect/protoregistry.conflictPolicy=warn" -o WeKnora ./cmd/server
+FROM weknora-installed-base:20261012
+COPY --from=builder /build/WeKnora /app/WeKnora
+COPY --from=dictionaries /go/pkg/mod/github.com/yanyiwu/ /root/go/pkg/mod/github.com/yanyiwu/
+RUN chgrp appuser /root && chmod 710 /root && gosu appuser test -r /root/go/pkg/mod/github.com/yanyiwu/gojieba@v1.4.7/deps/cppjieba/dict/jieba.dict.utf8
+LABEL local.ewan.feature="selective-reference-wiki" local.ewan.upstream="1edcd54b43606d9079bb36650efe3f68707a79ea"

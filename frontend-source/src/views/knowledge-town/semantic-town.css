@@ -1,0 +1,6 @@
+.town-page .semantic-strip{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:7px 0 11px;color:#72846b;font-size:11px}
+.town-page .semantic-strip button{background:transparent;border:0;color:#55755b;padding:0;font-size:11px;cursor:pointer}
+.town-page .semantic-objects{background:#f0f1df;border-radius:7px;padding:8px 10px;margin:8px 0;max-height:150px;overflow:auto}
+.town-page .semantic-objects p{font-size:10px;color:#8b977c;margin:0 0 5px}
+.town-page .semantic-objects button{display:block;width:100%;padding:7px 0;background:transparent;border:0;border-bottom:1px solid #dfe3ce;text-align:left;color:#526e54;cursor:pointer}
+.town-page .semantic-objects b{font-size:11px}.town-page .semantic-objects small{display:block;font-size:9px;color:#86947d;margin-top:3px}
