@@ -119,3 +119,89 @@ func TestAssociationCardsEnterAllowlistAndMarkUnreadAnswer(t *testing.T) {
 	read := evidence.FinalizeAnswer("T10 与 S16 已对照原文。")
 	require.NotContains(t, read, "association-excerpt")
 }
+
+func TestSharedCardCodeMarksOnlyTheNamedSource(t *testing.T) {
+	evidence := newSessionEvidence()
+	evidence.IngestResult(agenttools.ToolWikiReadPage, &types.ToolResult{
+		Success: true,
+		Output:  sharedCodeWikiPage(),
+	})
+
+	wu := "吴伯凡 T10 把部门 KPI 当成了整体。"
+	require.Equal(t, []string{"wu-doc"}, evidence.PendingSourceReads(wu))
+	wuFinal := evidence.FinalizeAnswer(wu)
+	require.Contains(t, wuFinal, "吴伯凡 T10")
+	require.Equal(t, 1, strings.Count(wuFinal, agenttools.AssociationExcerptMarker))
+
+	byName := "问题在于「KPI的合成谬误」。"
+	require.Equal(t, []string{"wu-doc"}, evidence.PendingSourceReads(byName))
+	require.Contains(t, evidence.FinalizeAnswer(byName), agenttools.AssociationExcerptMarker)
+
+	liu := "《刘嘉·统计学20讲》T10 讲的是抽样。"
+	require.Equal(t, []string{"liu-doc"}, evidence.PendingSourceReads(liu))
+	require.Contains(t, evidence.FinalizeAnswer(liu), agenttools.AssociationExcerptMarker)
+
+	// Reading the other book's T10 does not cover the card the answer named.
+	ingestReadSource(evidence, "liu-doc", "liu-chunk", "抽样分布描述的是样本统计量。")
+	require.Equal(t, []string{"wu-doc"}, evidence.PendingSourceReads(wu))
+	require.Contains(t, evidence.FinalizeAnswer(wu), agenttools.AssociationExcerptMarker)
+
+	bare := "卡片 T10 出现了很多次。"
+	require.Empty(t, evidence.PendingSourceReads(bare))
+	require.NotContains(t, evidence.FinalizeAnswer(bare), "association-excerpt")
+
+	pageOnly := "世界知识机制关联表汇总了这些机制，不点名具体卡片。"
+	require.Empty(t, evidence.PendingSourceReads(pageOnly))
+	require.NotContains(t, evidence.FinalizeAnswer(pageOnly), "association-excerpt")
+
+	chaos := "《失控》T1 不是这道题的材料。"
+	require.Equal(t, []string{"chaos-doc"}, evidence.PendingSourceReads(chaos))
+	require.Contains(t, evidence.FinalizeAnswer(chaos), agenttools.AssociationExcerptMarker)
+
+	ingestReadSource(evidence, "wu-doc", "wu-chunk", "KPI 的合成谬误是把局部指标当成了整体。")
+	ingestReadSource(evidence, "tao-doc", "tao-chunk", "数字化转型要看端到端，而不是部门 KPI。")
+
+	named := "《吴伯凡·伯凡·日知录》T10 与 S16 已经对照原文。"
+	require.Empty(t, evidence.PendingSourceReads(named))
+	namedFinal := evidence.FinalizeAnswer(named)
+	require.Contains(t, namedFinal, "《吴伯凡·伯凡·日知录》T10")
+	require.NotContains(t, namedFinal, "association-excerpt")
+
+	spacedName := "结论见「KPI 的合成谬误」。"
+	require.Empty(t, evidence.PendingSourceReads(spacedName))
+	require.NotContains(t, evidence.FinalizeAnswer(spacedName), "association-excerpt")
+
+	// A distinctly named card whose source is still unread keeps the marker.
+	require.Equal(t, []string{"chaos-doc"}, evidence.PendingSourceReads(chaos))
+	require.Contains(t, evidence.FinalizeAnswer(chaos), agenttools.AssociationExcerptMarker)
+
+	require.Empty(t, evidence.PendingSourceReads(liu))
+	require.NotContains(t, evidence.FinalizeAnswer(liu), "association-excerpt")
+}
+
+func sharedCodeWikiPage() string {
+	const page = "世界知识机制关联表"
+	return `<wiki_page>
+<metadata>
+<link>[[world-assoc|` + page + `]]</link>
+</metadata>
+<sources>
+<source knowledge_id="wu-doc">` + assocWuTitle + `</source>
+<source knowledge_id="liu-doc">《刘嘉·统计学20讲》T10</source>
+<source knowledge_id="tao-doc">` + assocTaoTitle + `</source>
+<source knowledge_id="chaos-doc">《失控》T1</source>
+</sources>
+</wiki_page>`
+}
+
+func ingestReadSource(evidence *sessionEvidence, knowledgeID, chunkID, body string) {
+	evidence.IngestResult(agenttools.ToolWikiReadSourceDoc, &types.ToolResult{
+		Success: true,
+		Data: map[string]interface{}{
+			"knowledge_id": knowledgeID,
+			"chunks": []map[string]interface{}{
+				{"chunk_id": chunkID, "knowledge_id": knowledgeID, "content": body},
+			},
+		},
+	})
+}
