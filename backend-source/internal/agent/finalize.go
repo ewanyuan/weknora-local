@@ -158,6 +158,9 @@ Now generate the final answer:`, query, imageRequirement)
 
 	// Safety net: strip any residual <think> blocks that may have leaked through
 	fullAnswer := agenttools.StripThinkBlocks(llmResult.Content)
+	if e.evidence != nil {
+		fullAnswer = e.evidence.FinalizeAnswer(fullAnswer)
+	}
 	logger.Infof(ctx, "[Agent][FinalAnswer] Final answer generated: %d characters", len(fullAnswer))
 	common.PipelineInfo(ctx, "Agent", "final_answer_done", map[string]interface{}{
 		"session_id": sessionID,

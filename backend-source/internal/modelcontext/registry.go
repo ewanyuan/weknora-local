@@ -13,6 +13,7 @@ import (
 	"encoding/json"
 	"reflect"
 	"sort"
+	"strings"
 
 	"github.com/Tencent/WeKnora/internal/models/chat"
 	"github.com/Tencent/WeKnora/internal/types"
@@ -189,6 +190,45 @@ func (r *Registry) RegisterChunk(ref ChunkReference) string {
 		return ""
 	}
 	return r.sources.RegisterChunk(ref)
+}
+
+// EnableCitationGrounding rejects citations whose chunk was not returned by a
+// tool in this request. Recent-document and history-only registrations stay
+// uncited.
+func (r *Registry) EnableCitationGrounding() {
+	if r == nil || r.sources == nil {
+		return
+	}
+	r.sources.enableCitationGrounding()
+}
+
+// MarkChunkGrounded records that a tool result returned this chunk id.
+func (r *Registry) MarkChunkGrounded(id string) {
+	if r == nil || r.sources == nil {
+		return
+	}
+	r.sources.noteGroundedChunk(id)
+}
+
+// SetCitationAllow adds a session-level guard on top of grounding. The guard
+// is called with the durable chunk id.
+func (r *Registry) SetCitationAllow(allow func(chunkID string) bool) {
+	if r == nil || r.sources == nil {
+		return
+	}
+	r.sources.allowChunk = allow
+}
+
+// DocumentHandle returns the request-local dN handle for a known document.
+func (r *Registry) DocumentHandle(id string) string {
+	if r == nil || r.sources == nil {
+		return ""
+	}
+	handle, ok := r.sources.docs.handleForKey(strings.TrimSpace(id))
+	if !ok {
+		return ""
+	}
+	return handle
 }
 
 func (r *Registry) RegisterDocument(id string) string {

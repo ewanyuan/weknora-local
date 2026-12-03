@@ -76,6 +76,7 @@ func (r *sourceRegistry) registerLegacyToolReferences(text string) {
 			KnowledgeBaseID: firstNonEmpty(publicAttr(kbAttrRE, tag), publicAttr(publicKBAttrRE, tag)),
 			DocumentTitle:   firstNonEmpty(publicAttr(knowledgeTitleAttrRE, tag), publicAttr(docAttrRE, tag)),
 		})
+		r.noteGroundedChunk(chunkID)
 	}
 }
 
@@ -159,9 +160,11 @@ func (r *sourceRegistry) ExpandText(text string) string {
 	if r == nil || text == "" {
 		return text
 	}
-	// Public citation tags are output-only. Drop any instance written directly
-	// by the model, then create canonical tags solely from registered handles.
-	text = modelKBTagRE.ReplaceAllString(text, "")
+	// Public citation tags are output-only. A model-written <kb> survives only
+	// when citation grounding is on and the chunk_id was actually returned.
+	// Otherwise it is dropped, and canonical tags are created from registered
+	// handles that the same check accepts.
+	text = modelKBTagRE.ReplaceAllStringFunc(text, r.keepModelKBTag)
 	text = modelWebTagRE.ReplaceAllString(text, "")
 	if !r.citationsEnabled {
 		return refCandidateRE.ReplaceAllString(text, "")
@@ -173,6 +176,9 @@ func (r *sourceRegistry) ExpandText(text string) string {
 		}
 		handle := strings.ToLower(match[1])
 		if chunkID, chunkRef, ok := r.chunks.resolve(handle); ok {
+			if !r.chunkCitationAllowed(chunkID) {
+				return ""
+			}
 			attrs := fmt.Sprintf(`doc="%s" chunk_id="%s"`, escapeAttr(chunkRef.DocumentTitle), escapeAttr(chunkID))
 			if chunkRef.KnowledgeBaseID != "" {
 				attrs += fmt.Sprintf(` kb_id="%s"`, escapeAttr(chunkRef.KnowledgeBaseID))
@@ -184,6 +190,17 @@ func (r *sourceRegistry) ExpandText(text string) string {
 		}
 		return ""
 	})
+}
+
+func (r *sourceRegistry) keepModelKBTag(tag string) string {
+	if r == nil || !r.groundingEnabled() {
+		return ""
+	}
+	chunkID := publicAttr(chunkAttrRE, tag)
+	if chunkID == "" || !r.chunkCitationAllowed(chunkID) {
+		return ""
+	}
+	return tag
 }
 
 func escapeAttr(value string) string { return html.EscapeString(value) }
@@ -232,7 +249,18 @@ func (d *citationStreamExpander) Feed(chunk string) string {
 			data = data[end+1:]
 			continue
 		}
-		if isNamedTagStart(lower, "kb") || isNamedTagStart(lower, "web") {
+		if isNamedTagStart(lower, "kb") {
+			end := strings.IndexByte(data, '>')
+			if end < 0 {
+				d.pending = data
+				break
+			}
+			tag := data[:end+1]
+			out.WriteString(d.registry.ExpandText(tag))
+			data = data[end+1:]
+			continue
+		}
+		if isNamedTagStart(lower, "web") {
 			end := strings.IndexByte(data, '>')
 			if end < 0 {
 				d.pending = data

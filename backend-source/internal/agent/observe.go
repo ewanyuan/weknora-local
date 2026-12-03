@@ -826,9 +826,19 @@ func redactHistoryKBResults(llmContext []chat.Message) []chat.Message {
 	redacted := make([]chat.Message, 0, len(llmContext))
 	for _, msg := range llmContext {
 		if msg.Role == "tool" && kbToolNames[msg.Name] {
+			// Source-doc reads stay readable: later turns have to see the
+			// chunk ids and bodies that were actually returned.
+			if msg.Name == agenttools.ToolWikiReadSourceDoc && !agenttools.IsToolErrorContent(msg.Content) {
+				redacted = append(redacted, msg)
+				continue
+			}
+			content := "[Previous retrieval result omitted — knowledge base may have changed. Please perform a fresh search.]"
+			if preserved := agenttools.PreservedRetrievalIdentifiers(msg.Content); preserved != "" {
+				content += "\n" + preserved
+			}
 			redacted = append(redacted, chat.Message{
 				Role:       msg.Role,
-				Content:    "[Previous retrieval result omitted — knowledge base may have changed. Please perform a fresh search.]",
+				Content:    content,
 				ToolCallID: msg.ToolCallID,
 				Name:       msg.Name,
 			})

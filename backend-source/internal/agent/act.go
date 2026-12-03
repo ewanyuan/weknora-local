@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -511,7 +512,9 @@ func (e *AgentEngine) runToolCall(
 
 	var result *types.ToolResult
 	var err error
-	if len(tc.UnresolvedHandles) > 0 {
+	if refusal := e.refuseUnseenSourceDocument(tc.Function.Name, args); refusal != "" {
+		result = &types.ToolResult{Success: false, Error: refusal}
+	} else if len(tc.UnresolvedHandles) > 0 {
 		// A temporary handle is not an application identity. Fail before tool
 		// execution so a hallucinated/stale cN/dN/bN/wN/iN/res:// token can
 		// never reach persistence, an external service, or a routing decision.
@@ -585,5 +588,42 @@ func (e *AgentEngine) runToolCall(
 		logger.Debugf(ctx, "%s Tool error: %s", toolTag, toolCall.Result.Error)
 	}
 
+	e.observeToolResult(tc.Function.Name, args, toolCall.Result)
 	return toolCall
+}
+
+// refuseUnseenSourceDocument blocks wiki_read_source_doc until the document id
+// has appeared in a tool result from this session. Recent documents and ids
+// the model invents are not enough.
+func (e *AgentEngine) refuseUnseenSourceDocument(toolName string, args map[string]any) string {
+	if e == nil || e.evidence == nil || toolName != agenttools.ToolWikiReadSourceDoc {
+		return ""
+	}
+	knowledgeID, _ := args["knowledge_id"].(string)
+	knowledgeID = strings.TrimSpace(knowledgeID)
+	if knowledgeID == "" || e.evidence.HasKnowledgeID(knowledgeID) {
+		return ""
+	}
+	return fmt.Sprintf(
+		"wiki_read_source_doc refused: %s has not appeared in this session's tool results. Locate the document from an earlier tool result before reading it. Do not reuse an id that only appeared as a recent document.",
+		knowledgeID,
+	)
+}
+
+func (e *AgentEngine) observeToolResult(toolName string, args map[string]any, result *types.ToolResult) {
+	if e == nil || e.evidence == nil {
+		return
+	}
+	if toolName == agenttools.ToolWikiReadSourceDoc {
+		if knowledgeID, _ := args["knowledge_id"].(string); strings.TrimSpace(knowledgeID) != "" {
+			e.evidence.NoteReadAttempt(knowledgeID)
+		}
+	}
+	e.evidence.IngestResult(toolName, result)
+	if e.modelContext == nil || result == nil || !result.Success {
+		return
+	}
+	for _, chunkID := range agenttools.ChunkIDsFromToolResult(result) {
+		e.modelContext.MarkChunkGrounded(chunkID)
+	}
 }

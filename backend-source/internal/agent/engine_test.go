@@ -187,6 +187,7 @@ func TestStreamLLMChunkReferenceExpandsBeforeEmission(t *testing.T) {
 		KnowledgeBaseID: "kb-1",
 		DocumentTitle:   "Doc",
 	})
+	engine.modelContext.MarkChunkGrounded("chunk-1")
 	result, err := engine.streamLLMToEventBus(context.Background(), nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, `answer <kb doc="Doc" chunk_id="chunk-1" kb_id="kb-1" />`, result.Content)
@@ -890,4 +891,99 @@ func TestStreamFinalAnswerToEventBus_EmitsDoneWhenProviderEndsWithEmptyChunk(t *
 	assert.Equal(t, "final answer", finalAnswerEvents[0].Content+finalAnswerEvents[1].Content,
 		"a decoder may hold a short suffix until Done to rule out a split model handle")
 	assert.Equal(t, "final answer", state.FinalAnswer)
+}
+
+func TestStreamDropsCitationsForChunksNotReturnedByTools(t *testing.T) {
+	model := &mockChat{responses: []mockResponse{{chunks: []types.StreamResponse{
+		{ResponseType: types.ResponseTypeAnswer, Content: `seen <ref id="c1"/> invented <kb doc="Book" chunk_id="invented-chunk" />`, Done: true},
+	}}}}
+	engine := newTestEngine(t, model)
+	engine.modelContext.RegisterChunk(modelcontext.ChunkReference{
+		ChunkID:         "recent-chunk",
+		KnowledgeBaseID: "kb-1",
+		DocumentTitle:   "Recent",
+	})
+
+	result, err := engine.streamLLMToEventBus(context.Background(), nil, nil, nil)
+	require.NoError(t, err)
+	require.NotContains(t, result.Content, "recent-chunk")
+	require.NotContains(t, result.Content, "invented-chunk")
+	require.NotContains(t, result.Content, "<kb")
+}
+
+func TestWikiReadSourceDocRefusesKnowledgeIDNotInToolResults(t *testing.T) {
+	engine := newTestEngine(t, &mockChat{})
+	engine.toolRegistry = agenttools.NewToolRegistry()
+	tool := newCountingTool(agenttools.ToolWikiReadSourceDoc)
+	engine.toolRegistry.RegisterTool(tool)
+	engine.modelContext.RegisterDocument("recent-doc")
+
+	refused := engine.runToolCall(context.Background(), types.LLMToolCall{
+		ID:       "call-unseen",
+		Function: types.FunctionCall{Name: tool.Name(), Arguments: `{"knowledge_id":"recent-doc"}`},
+	}, 0, 0, 1, "session", "message")
+	require.Zero(t, tool.calls)
+	require.NotNil(t, refused.Result)
+	require.False(t, refused.Result.Success)
+	require.Contains(t, refused.Result.Error, "has not appeared")
+
+	engine.evidence.IngestResult(agenttools.ToolWikiSearch, &types.ToolResult{
+		Success: true,
+		Output:  `<search_results><source knowledge_id="recent-doc">Ethics</source></search_results>`,
+	})
+	allowed := engine.runToolCall(context.Background(), types.LLMToolCall{
+		ID:       "call-seen",
+		Function: types.FunctionCall{Name: tool.Name(), Arguments: `{"knowledge_id":"recent-doc"}`},
+	}, 0, 0, 1, "session", "message")
+	require.Equal(t, 1, tool.calls)
+	require.NotNil(t, allowed.Result)
+	require.True(t, allowed.Result.Success)
+}
+
+func TestSelectedCardRequiresItsOwnSourceDocument(t *testing.T) {
+	model := &mockChat{responses: []mockResponse{
+		{chunks: []types.StreamResponse{
+			{ResponseType: types.ResponseTypeAnswer, Content: `吴伯凡 T10 shows the delay <kb doc="Ethics" chunk_id="other-chunk" />`, Done: true, FinishReason: "stop"},
+		}},
+		{chunks: []types.StreamResponse{
+			{ResponseType: types.ResponseTypeAnswer, Content: `吴伯凡 T10 remains an association summary`, Done: true, FinishReason: "stop"},
+		}},
+	}}
+	engine := newTestEngine(t, model)
+	engine.evidence.IngestResult(agenttools.ToolWikiReadPage, &types.ToolResult{
+		Success: true,
+		Output: `<wiki_page><metadata><link>[[entity/wu|吴伯凡 T10]]</link></metadata>` +
+			`<sources><source knowledge_id="card-src">吴伯凡原文</source></sources></wiki_page>`,
+	})
+	engine.modelContext.RegisterChunk(modelcontext.ChunkReference{
+		ChunkID:       "other-chunk",
+		KnowledgeID:   "other-doc",
+		DocumentTitle: "Ethics",
+	})
+	engine.modelContext.MarkChunkGrounded("other-chunk")
+	engine.evidence.IngestResult(agenttools.ToolWikiReadSourceDoc, &types.ToolResult{
+		Success: true,
+		Data: map[string]interface{}{
+			"knowledge_id": "other-doc",
+			"chunks": []map[string]interface{}{
+				{"chunk_id": "other-chunk", "knowledge_id": "other-doc", "content": "unrelated"},
+			},
+		},
+	})
+
+	state := &types.AgentState{}
+	messages := emptyMessages()
+	emptyRetries, same := 0, 0
+	last := ""
+	outcome, err := engine.runReActIteration(context.Background(), state, &messages, nil, "sess", "msg", "q", &emptyRetries, &same, &last)
+	require.NoError(t, err)
+	require.Equal(t, iterOutcomeContinue, outcome)
+	require.Contains(t, messages[len(messages)-1].Content, "card-src")
+	require.Contains(t, messages[len(messages)-1].Content, "wiki_read_source_doc")
+
+	outcome, err = engine.runReActIteration(context.Background(), state, &messages, nil, "sess", "msg", "q", &emptyRetries, &same, &last)
+	require.NoError(t, err)
+	require.Equal(t, iterOutcomeBreak, outcome)
+	require.Contains(t, state.FinalAnswer, "association-excerpt")
+	require.NotContains(t, state.FinalAnswer, "other-chunk")
 }
