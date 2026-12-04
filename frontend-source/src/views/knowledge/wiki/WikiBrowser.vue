@@ -447,7 +447,7 @@
                 <t-icon name="file-unknown" size="36px" />
               </div>
               <p class="wiki-empty-title">{{ $t('knowledgeEditor.wikiBrowser.emptyTitle') }}</p>
-              <p class="wiki-empty-desc">{{ $t('knowledgeEditor.wikiBrowser.emptyDesc') }}</p>
+              <p class="wiki-empty-desc">{{ wikiEmptyDescription }}</p>
             </div>
           </template>
         </div>
@@ -717,7 +717,7 @@
                 </div>
               </template>
               <div v-else-if="!indexLoading" class="wiki-reader-empty">
-                <p class="wiki-empty-title">{{ $t('knowledgeEditor.wikiBrowser.indexEmpty') }}</p>
+                <p class="wiki-empty-title">{{ wikiIndexEmptyText }}</p>
               </div>
             </template>
 
@@ -730,7 +730,7 @@
               </p>
               <template v-else>
                 <p class="wiki-empty-title">{{ $t('knowledgeEditor.wikiBrowser.emptyTitle') }}</p>
-                <p class="wiki-empty-desc">{{ $t('knowledgeEditor.wikiBrowser.emptyDesc') }}</p>
+                <p class="wiki-empty-desc">{{ wikiEmptyDescription }}</p>
               </template>
             </div>
           </div>
@@ -886,6 +886,7 @@ import {
   expandedWikiDirectoryPaths,
   expandWikiDirectoryPath,
 } from './wikiDirectoryState'
+import { visibleWikiSidebarTabs } from './wikiSidebarTabs'
 import { getKnowledgeDetails } from '@/api/knowledge-base'
 import { createSessions } from '@/api/chat'
 import ChatView from '@/views/chat/index.vue'
@@ -1377,7 +1378,10 @@ function preferredDefaultTab(tabs: Array<{ type: string }>): string {
 // template expects: one {type, label, items, total, loading, hasMore}
 // per displayed group. Groups with zero total are hidden (nothing to
 // show) but groups with total > 0 but items.length === 0 still render
-// so the collapse header can trigger a lazy fetch.
+// so the collapse header can trigger a lazy fetch. An editable wiki whose
+// content tabs have all finished loading empty keeps the knowledge tab:
+// the new-folder and new-page actions live in that tab bar, and empty
+// folders only appear on the knowledge tab.
 const groupedPages = computed(() => {
   type Group = {
     type: string
@@ -1386,6 +1390,7 @@ const groupedPages = computed(() => {
     total: number
     loading: boolean
     hasMore: boolean
+    settled: boolean
   }
   const out: Group[] = []
   const seen = new Set<string>()
@@ -1398,10 +1403,11 @@ const groupedPages = computed(() => {
     return byType[tab] || 0
   }
   const push = (tab: string) => {
+    if (seen.has(tab)) return
     const bucket = pagesByType.value[tab]
     if (!bucket) return
+    seen.add(tab)
     const total = bucket.total || statTotal(tab) || bucket.categoryPaths.length
-    if (total === 0) return
     out.push({
       type: tab,
       label: getTypeLabel(tab),
@@ -1409,18 +1415,21 @@ const groupedPages = computed(() => {
       total,
       loading: bucket.loading,
       hasMore: bucket.total > 0 && bucket.items.length < bucket.total,
+      settled: bucket.initialized && bucket.categoriesInitialized,
     })
-    seen.add(tab)
   }
   for (const tab of CONTENT_TABS) push(tab)
   // Any tabs present in the buckets but not handled above go last in insertion
   // order so the sidebar doesn't suddenly hide a future tab.
   for (const tab of Object.keys(pagesByType.value)) {
-    if (seen.has(tab)) continue
     if (tab === 'index') continue
     push(tab)
   }
-  return out
+  return visibleWikiSidebarTabs(out, {
+    canEdit: !!props.canEdit,
+    shellTab: KNOWLEDGE_TAB,
+    settledTabs: CONTENT_TABS,
+  })
 })
 
 // hasContentPages is the sidebar's empty-state gate. The old version
@@ -1433,6 +1442,20 @@ const hasContentPages = computed(() => {
   }
   return false
 })
+
+// Editors can create the first page by hand. Readers still see the upload
+// hint, because the new-folder and new-page actions are not rendered for them.
+const wikiEmptyDescription = computed(() =>
+  t(props.canEdit
+    ? 'knowledgeEditor.wikiBrowser.emptyDescEditable'
+    : 'knowledgeEditor.wikiBrowser.emptyDesc'),
+)
+
+const wikiIndexEmptyText = computed(() =>
+  t(props.canEdit
+    ? 'knowledgeEditor.wikiBrowser.indexEmptyEditable'
+    : 'knowledgeEditor.wikiBrowser.indexEmpty'),
+)
 
 // Pipeline ingest stores source_refs as bare knowledge IDs (see wiki_ingest_batch)
 // so filenames do not leak into LLM citation strings. Resolve titles for display.
@@ -1894,9 +1917,9 @@ async function setActiveTab(type: string) {
   if (pageListRef.value) pageListRef.value.scrollTop = 0
 }
 
-// visibleTabs mirrors groupedPages but is meant for rendering the
-// horizontal tab bar: only non-empty types survive, in typeOrder with
-// any unknown types appended after.
+// visibleTabs mirrors groupedPages for the horizontal tab bar. Non-empty
+// types survive in display order. An editable wiki with no content pages
+// still contributes the knowledge tab so its create actions stay mounted.
 const visibleTabs = computed(() =>
   groupedPages.value.map(g => ({ type: g.type, label: g.label, total: g.total }))
 )
